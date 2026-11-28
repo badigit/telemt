@@ -14,10 +14,18 @@ impl UpstreamManager {
         // Configuration order is the priority within each health tier.
         let candidates = {
             let states = self.upstreams.read().await;
-            let mut indices: Vec<usize> = states.iter().enumerate()
-                .filter(|(_, state)| scope.map_or(state.config.scopes.is_empty(), |s| {
-                    state.config.scopes.split(',').any(|value| value.trim() == s)
-                }))
+            let mut indices: Vec<usize> = states
+                .iter()
+                .enumerate()
+                .filter(|(_, state)| {
+                    scope.map_or(state.config.scopes.is_empty(), |s| {
+                        state
+                            .config
+                            .scopes
+                            .split(',')
+                            .any(|value| value.trim() == s)
+                    })
+                })
                 .map(|(idx, _)| idx)
                 .collect();
             indices.sort_by_key(|&idx| !states[idx].healthy);
@@ -29,15 +37,22 @@ impl UpstreamManager {
         for (position, idx) in candidates.into_iter().take(candidate_count).enumerate() {
             let remaining = self.connect_budget.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                last_error = ProxyError::ConnectionTimeout { addr: target.to_string() };
+                last_error = ProxyError::ConnectionTimeout {
+                    addr: target.to_string(),
+                };
                 break;
             }
             let (mut config, bind_rr, preference) = {
                 let states = self.upstreams.read().await;
                 let state = &states[idx];
-                (state.config.clone(), Some(state.bind_rr.clone()),
-                    dc_idx.and_then(UpstreamState::dc_array_idx)
-                        .map(|di| state.dc_ip_pref[di]).unwrap_or(IpPreference::Unknown))
+                (
+                    state.config.clone(),
+                    Some(state.bind_rr.clone()),
+                    dc_idx
+                        .and_then(UpstreamState::dc_array_idx)
+                        .map(|di| state.dc_ip_pref[di])
+                        .unwrap_or(IpPreference::Unknown),
+                )
             };
             if let Some(s) = scope {
                 config.selected_scope = s.to_string();
@@ -46,30 +61,39 @@ impl UpstreamManager {
             let candidate_target = if dc_idx.is_some() {
                 match Self::resolve_runtime_dc_target(target, dc_idx, &config, preference) {
                     Ok(value) => value,
-                    Err(error) => { last_error = error; continue; }
+                    Err(error) => {
+                        last_error = error;
+                        continue;
+                    }
                 }
-            } else { target };
+            } else {
+                target
+            };
             let timeout = remaining.min(Duration::from_secs(self.tg_connect_timeout_secs));
             attempts += 1;
             self.stats.increment_upstream_connect_attempt_total();
             let attempt_started = Instant::now();
             // Cover the entire dial, including DNS, proxy TCP and SOCKS negotiation.
             let operation = async {
-                let (mut stream, egress) = self.connect_via_upstream(
-                    idx, &config, candidate_target, bind_rr.clone(), timeout).await?;
+                let (mut stream, egress) = self
+                    .connect_via_upstream(idx, &config, candidate_target, bind_rr.clone(), timeout)
+                    .await?;
                 if probe {
                     telegram_probe(&mut stream).await?;
                     // Never reuse the probe's protocol state for the user's encrypted session.
                     drop(stream);
-                    self.connect_via_upstream(idx, &config, candidate_target, bind_rr, timeout).await
+                    self.connect_via_upstream(idx, &config, candidate_target, bind_rr, timeout)
+                        .await
                 } else {
                     Ok((stream, egress))
                 }
             };
             let result = tokio::time::timeout(timeout, operation).await;
-            let result = result.unwrap_or_else(|_| Err(ProxyError::ConnectionTimeout {
-                addr: candidate_target.to_string(),
-            }));
+            let result = result.unwrap_or_else(|_| {
+                Err(ProxyError::ConnectionTimeout {
+                    addr: candidate_target.to_string(),
+                })
+            });
             match result {
                 Ok((stream, egress)) => {
                     let mut states = self.upstreams.write().await;
@@ -77,11 +101,16 @@ impl UpstreamManager {
                     state.healthy = true;
                     state.fails = 0;
                     if let Some(di) = dc_idx.and_then(UpstreamState::dc_array_idx) {
-                        state.dc_latency[di].update(attempt_started.elapsed().as_secs_f64() * 1000.0);
+                        state.dc_latency[di]
+                            .update(attempt_started.elapsed().as_secs_f64() * 1000.0);
                     }
                     self.stats.increment_upstream_connect_success_total();
-                    self.stats.observe_upstream_connect_attempts_per_request(attempts);
-                    self.stats.observe_upstream_connect_duration_ms(started.elapsed().as_millis() as u64, true);
+                    self.stats
+                        .observe_upstream_connect_attempts_per_request(attempts);
+                    self.stats.observe_upstream_connect_duration_ms(
+                        started.elapsed().as_millis() as u64,
+                        true,
+                    );
                     return Ok((stream, egress));
                 }
                 Err(error) => {
@@ -104,14 +133,18 @@ impl UpstreamManager {
             }
         }
         self.stats.increment_upstream_connect_fail_total();
-        self.stats.observe_upstream_connect_attempts_per_request(attempts);
-        self.stats.observe_upstream_connect_duration_ms(started.elapsed().as_millis() as u64, false);
+        self.stats
+            .observe_upstream_connect_attempts_per_request(attempts);
+        self.stats
+            .observe_upstream_connect_duration_ms(started.elapsed().as_millis() as u64, false);
         Err(last_error)
     }
 }
 
 /// Verify a bounded unauthenticated MTProto exchange, without user data or credentials.
-pub(super) async fn telegram_probe<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<()> {
+pub(super) async fn telegram_probe<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let nonce: [u8; 16] = rand::rng().random();
     let mut request = Vec::with_capacity(48);
@@ -129,18 +162,24 @@ pub(super) async fn telegram_probe<S: AsyncRead + AsyncWrite + Unpin>(stream: &m
     stream.read_exact(&mut length).await?;
     let length = u32::from_le_bytes(length) as usize;
     if !(76..=4096).contains(&length) {
-        return Err(ProxyError::InvalidHandshake("Invalid Telegram probe frame length".into()));
+        return Err(ProxyError::InvalidHandshake(
+            "Invalid Telegram probe frame length".into(),
+        ));
     }
     let mut response = vec![0; length];
     stream.read_exact(&mut response).await?;
-    let body_len = u32::from_le_bytes(response[16..20].try_into().map_err(|_| {
-        ProxyError::InvalidHandshake("Invalid Telegram probe body length".into())
-    })?) as usize;
-    if body_len != length - 20 || response[..8] != [0; 8]
+    let body_len =
+        u32::from_le_bytes(response[16..20].try_into().map_err(|_| {
+            ProxyError::InvalidHandshake("Invalid Telegram probe body length".into())
+        })?) as usize;
+    if body_len != length - 20
+        || response[..8] != [0; 8]
         || response[20..24] != 0x05162463u32.to_le_bytes()
         || response[24..40] != nonce
     {
-        return Err(ProxyError::InvalidHandshake("Telegram probe response/nonce mismatch".into()));
+        return Err(ProxyError::InvalidHandshake(
+            "Telegram probe response/nonce mismatch".into(),
+        ));
     }
     Ok(())
 }
